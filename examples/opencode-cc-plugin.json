@@ -1,0 +1,9 @@
+{
+  "disabledHooks": {
+    "PreToolUse":        ["vibe-island-bridge"],
+    "PostToolUse":       ["vibe-island-bridge"],
+    "UserPromptSubmit":  ["vibe-island-bridge"],
+    "Stop":              ["vibe-island-bridge"],
+    "PreCompact":        ["vibe-island-bridge"]
+  }
+}
