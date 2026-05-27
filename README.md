@@ -27,8 +27,10 @@ This plugin fixes all three.
 ## How it works
 
 - Subscribes to OpenCode plugin events (`session.*`, `message.part.updated`, `permission.*`, `question.*`).
-- Sends them to Vibe Island's Unix socket at `~/.vibe-island/run/vibe-island.sock` with `source: "opencode"`.
-- Walks the process tree to find your `opencode attach` terminal's real `tty`, so click-to-jump returns to the correct Ghostty tab.
+- Backfills recent or currently busy OpenCode sessions on startup, so sessions opened before the plugin loaded still appear.
+- Sends canonical OpenCode session IDs (`ses_...`) to Vibe Island with `source: "opencode"`; it does not prefix IDs with `opencode-`, because Vibe Island treats the prefix as the whole session group.
+- Sends events to Vibe Island's Unix socket at `~/.vibe-island/run/vibe-island.sock` with `source: "opencode"`.
+- Reads `opencode attach` processes to find terminal `tty` metadata. Exact Ghostty click-to-jump requires the attach command to include `--session <ses_...>` or `-s <ses_...>`; otherwise multiple attach windows with the same server and `--dir` are indistinguishable at the OS/plugin layer, so jump is best-effort.
 - Sanitizes user input before it becomes a title: strips `<auto-slash-command>` / `<command-instruction>` blocks and `[Image N]` placeholders.
 - Holds the connection for `PermissionRequest` and `AskUserQuestion`, then replies back to OpenCode in-process when Vibe Island decides.
 
@@ -67,6 +69,14 @@ If you use oh-my-openagent's Claude-hook compatibility layer, also disable the C
 
 Restart OpenCode (`oc-restart` if you have it, or just kill the server and reattach).
 
+For exact Ghostty click-to-jump when you keep multiple OpenCode attach windows open, attach each window to its session explicitly:
+
+```bash
+opencode attach http://127.0.0.1:4096 --dir "$PWD" --session ses_...
+```
+
+Plain multi-attach windows like `opencode attach http://127.0.0.1:4096 --dir "$PWD"` all look identical from the plugin process. OpenCode exposes sessions through the server API, but it does not expose which attached TUI window is currently viewing which session. Without `--session`, the plugin can still create separate Vibe Island session cards, but terminal jump can only use a best-effort candidate TTY.
+
 ## Verify
 
 Send a real prompt in OpenCode, then check Vibe Island's log:
@@ -75,7 +85,7 @@ Send a real prompt in OpenCode, then check Vibe Island's log:
 tail -f "$HOME/Library/Logs/VibeIsland/vibe-island.log" | grep 'recv event'
 ```
 
-You should see `source=opencode` (not `source=claude`) and clicking the session card should jump back to your Ghostty tab.
+You should see `source=opencode` (not `source=claude`) and distinct `session=ses_...` values. If the attach command includes `--session ses_...`, clicking the matching session card should jump back to that Ghostty tab.
 
 ## Why a community plugin?
 
