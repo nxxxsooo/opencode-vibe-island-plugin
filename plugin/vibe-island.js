@@ -16,6 +16,8 @@
 import { connect } from "net";
 
 const SOCKET = require("os").homedir() + "/.vibe-island/run/vibe-island.sock";
+const BACKFILL_WINDOW_MS = 45 * 60 * 1000;
+const MAX_BACKFILL_SESSIONS = 12;
 
 function sendToSocket(json) {
   return new Promise((resolve) => {
@@ -76,31 +78,87 @@ export default async ({ client, serverUrl }) => {
     return /\[Image\s+\d+\]/i.test(String(text || "")) ? "Image prompt" : "";
   }
 
-  // Find the matching `opencode attach` terminal so Vibe Island knows
-  // which Ghostty (or other terminal) tty to jump back to.
-  let attachTerminalCache = { key: "", value: null, at: 0 };
-  function findAttachTerminal(cwd) {
-    const key = cwd || process.env.PWD || "";
+  function toVibeSessionId(openCodeSessionId) {
+    return openCodeSessionId || "opencode";
+  }
+
+  function toOpenCodeSessionId(vibeSessionId) {
+    return String(vibeSessionId || "").replace(/^opencode-/, "");
+  }
+
+  // Find `opencode attach` terminals so Vibe Island can create one
+  // card per OpenCode session instead of collapsing same-cwd windows.
+  let attachTerminalCache = { value: [], at: 0 };
+  const sessionTerminal = new Map();
+
+  function parseAttachDir(args) {
+    const match = String(args || "").match(/(?:^|\s)--dir(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/);
+    return match ? (match[1] || match[2] || match[3] || "") : "";
+  }
+
+  function parseAttachSession(args) {
+    const match = String(args || "").match(/(?:^|\s)(?:--session|-s)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/);
+    return match ? (match[1] || match[2] || match[3] || "") : "";
+  }
+
+  function listAttachTerminals() {
     const now = Date.now();
-    if (attachTerminalCache.key === key && now - attachTerminalCache.at < 2000) {
-      return attachTerminalCache.value;
-    }
-    let value = null;
+    if (now - attachTerminalCache.at < 2000) return attachTerminalCache.value;
+    let value = [];
     try {
       const { execFileSync } = require("child_process");
       const output = execFileSync("ps", ["-axo", "pid=,ppid=,tty=,args="], { timeout: 1000 }).toString();
-      const lines = output.split(/\n/)
+      value = output.split(/\n/)
         .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/))
         .filter(Boolean)
-        .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), tty: m[3], args: m[4] }))
-        .filter((p) => p.tty && p.tty !== "??" && p.tty !== "?" && /opencode\s+attach\s+http:\/\/127\.0\.0\.1:/.test(p.args));
-      const exact = key ? lines.filter((p) => p.args.includes(`--dir ${key}`)) : [];
-      const pool = exact.length > 0 ? exact : lines;
-      const chosen = pool.sort((a, b) => b.pid - a.pid)[0];
-      if (chosen) value = { pid: chosen.pid, ppid: chosen.ppid, tty: `/dev/${chosen.tty}` };
+        .map((m) => ({
+          pid: Number(m[1]),
+          ppid: Number(m[2]),
+          tty: m[3],
+          args: m[4],
+          dir: parseAttachDir(m[4]),
+          session: parseAttachSession(m[4]),
+        }))
+        .filter((p) => p.tty && p.tty !== "??" && p.tty !== "?" && /opencode\s+attach\s+https?:\/\/(?:127\.0\.0\.1|localhost):\d+/.test(p.args))
+        .sort((a, b) => b.pid - a.pid);
     } catch {}
-    attachTerminalCache = { key, value, at: now };
+    attachTerminalCache = { value, at: now };
     return value;
+  }
+
+  function terminalsForCwd(cwd) {
+    const key = cwd || process.env.PWD || "";
+    const terminals = listAttachTerminals();
+    if (!key) return terminals;
+    const exact = terminals.filter((p) => p.dir === key || p.args.includes(`--dir ${key}`) || p.args.includes(`--dir=${key}`));
+    return exact.length > 0 ? exact : terminals;
+  }
+
+  function findAttachTerminal(cwd, sessionId) {
+    const pool = terminalsForCwd(cwd);
+    if (sessionId) {
+      const exactSession = pool.find((p) => p.session && (p.session === sessionId || p.session === toOpenCodeSessionId(sessionId)));
+      if (exactSession) {
+        const value = { pid: exactSession.pid, ppid: exactSession.ppid, tty: `/dev/${exactSession.tty}` };
+        sessionTerminal.set(sessionId, value);
+        return value;
+      }
+      const cached = sessionTerminal.get(sessionId);
+      if (cached && pool.some((p) => p.pid === cached.pid)) return cached;
+      const used = new Set([...sessionTerminal.values()].map((p) => p.pid));
+      const chosen = pool.find((p) => !used.has(p.pid)) || pool[0];
+      if (chosen) {
+        const value = { pid: chosen.pid, ppid: chosen.ppid, tty: `/dev/${chosen.tty}` };
+        sessionTerminal.set(sessionId, value);
+        return value;
+      }
+    }
+    const fallback = pool[0];
+    return fallback ? { pid: fallback.pid, ppid: fallback.ppid, tty: `/dev/${fallback.tty}` } : null;
+  }
+
+  function attachCountForCwd(cwd) {
+    return terminalsForCwd(cwd).length;
   }
 
   const ENV_KEYS = [
@@ -140,7 +198,7 @@ export default async ({ client, serverUrl }) => {
   function setTabTitle(sessionId, cwd, userText, aiTitle) {
     if (!isOsc2Terminal) return;
     const project = (cwd || process.env.PWD || "session").split("/").pop() || "session";
-    const prefix = sessionId.replace("opencode-", "").slice(0, 16);
+    const prefix = String(sessionId).slice(0, 16);
     if (aiTitle) {
       displayTitle = sanitizeDisplayText(aiTitle).replace(/\n/g, " ").slice(0, 30);
     } else if (!displayTitle && userText) {
@@ -148,14 +206,14 @@ export default async ({ client, serverUrl }) => {
     }
     const title = displayTitle ? `${project} · ${displayTitle} · ${prefix}` : `${project} · ${prefix}`;
     const osc = `\x1b]2;${title}\x07`;
-    const titleTty = detectedTty || findAttachTerminal(cwd)?.tty;
+    const titleTty = detectedTty || findAttachTerminal(cwd, sessionId)?.tty;
     if (titleTty) {
       try { require("fs").writeFileSync(titleTty, osc); } catch {}
     }
   }
 
   function base(sessionId, extra) {
-    const terminal = findAttachTerminal(extra?.cwd);
+    const terminal = findAttachTerminal(extra?.cwd, sessionId);
     const tty = terminal?.tty || detectedTty;
     return {
       session_id: sessionId,
@@ -174,6 +232,92 @@ export default async ({ client, serverUrl }) => {
     };
   }
 
+  function unwrapData(response, fallback) {
+    if (Array.isArray(response)) return response;
+    if (response && Array.isArray(response.data)) return response.data;
+    return fallback;
+  }
+
+  async function fetchJson(path) {
+    const url = `http://localhost:${serverPort}${path}`;
+    if (internalFetch) {
+      const response = await internalFetch(new Request(url));
+      return response.json();
+    }
+    const response = await fetch(url);
+    return response.json();
+  }
+
+  async function listSessions() {
+    if (client?.session?.list) return unwrapData(await client.session.list(), []);
+    return fetchJson("/session");
+  }
+
+  async function sessionStatuses() {
+    if (client?.session?.status) {
+      const response = await client.session.status();
+      return response?.data || response || {};
+    }
+    return fetchJson("/session/status");
+  }
+
+  async function sessionMessages(sessionId) {
+    if (client?.session?.messages) return unwrapData(await client.session.messages({ path: { id: sessionId } }), []);
+    return fetchJson(`/session/${sessionId}/message`);
+  }
+
+  function lastUserPrompt(messages) {
+    for (const message of [...messages].reverse()) {
+      if (message?.info?.role !== "user") continue;
+      const text = (message.parts || [])
+        .filter((part) => part?.type === "text")
+        .map((part) => part.text || "")
+        .join("\n");
+      const display = displayUserText(text);
+      if (display) return display;
+    }
+    return "";
+  }
+
+  let lastBackfillAt = 0;
+  async function backfillSessions() {
+    const now = Date.now();
+    if (now - lastBackfillAt < 30000) return;
+    lastBackfillAt = now;
+    try {
+      const [list, status] = await Promise.all([listSessions(), sessionStatuses()]);
+      const activeIds = new Set(Object.entries(status || {})
+        .filter(([, value]) => value?.type && value.type !== "idle")
+        .map(([id]) => id));
+      const candidates = list
+        .filter((session) => session?.id && !session.parentID && !session.time?.archived)
+        .filter((session) => activeIds.has(session.id) || now - (session.time?.updated || 0) < BACKFILL_WINDOW_MS)
+        .sort((a, b) => (b.time?.updated || 0) - (a.time?.updated || 0));
+      const perCwd = new Map();
+      for (const session of candidates) {
+        const cwd = session.directory || process.env.PWD || "";
+        const limit = Math.max(1, attachCountForCwd(cwd));
+        const group = perCwd.get(cwd) || [];
+        if (group.length >= limit) continue;
+        group.push(session);
+        perCwd.set(cwd, group);
+      }
+      const selected = [...perCwd.values()].flat().slice(0, MAX_BACKFILL_SESSIONS);
+      for (const session of selected) {
+        const cwd = session.directory || process.env.PWD || "";
+        const sid = toVibeSessionId(session.id);
+        sessionCwd.set(session.id, cwd);
+        const state = getSession(session.id);
+        if (session.title && !session.title.startsWith("New session")) state.pendingTitle = session.title;
+        await sendToSocket(base(sid, { hook_event_name: "SessionStart", cwd, codex_title: session.title || undefined }));
+        try {
+          const prompt = lastUserPrompt(await sessionMessages(session.id));
+          if (prompt) await sendToSocket(base(sid, { hook_event_name: "UserPromptSubmit", cwd, prompt }));
+        } catch {}
+      }
+    } catch {}
+  }
+
   function mapEvent(ev) {
     const t = ev.type;
     const p = ev.properties || {};
@@ -181,27 +325,27 @@ export default async ({ client, serverUrl }) => {
     if (t === "session.created" && p.info) {
       const cwd = p.info.directory || "";
       sessionCwd.set(p.info.id, cwd);
-      return base(`opencode-${p.info.id}`, { hook_event_name: "SessionStart", cwd });
+      return base(toVibeSessionId(p.info.id), { hook_event_name: "SessionStart", cwd });
     }
     if (t === "session.deleted" && p.info) {
-      sessions.delete(p.info.id); sessionCwd.delete(p.info.id);
-      return base(`opencode-${p.info.id}`, { hook_event_name: "SessionEnd" });
+      sessions.delete(p.info.id); sessionCwd.delete(p.info.id); sessionTerminal.delete(toVibeSessionId(p.info.id));
+      return base(toVibeSessionId(p.info.id), { hook_event_name: "SessionEnd" });
     }
     if (t === "session.updated" && p.info) {
       if (p.info.directory) sessionCwd.set(p.info.id, p.info.directory);
       if (p.info.time?.archived) {
-        sessions.delete(p.info.id); sessionCwd.delete(p.info.id);
-        return base(`opencode-${p.info.id}`, { hook_event_name: "SessionEnd" });
+        sessions.delete(p.info.id); sessionCwd.delete(p.info.id); sessionTerminal.delete(toVibeSessionId(p.info.id));
+        return base(toVibeSessionId(p.info.id), { hook_event_name: "SessionEnd" });
       }
       if (p.info.title && !p.info.title.startsWith("New session")) {
         const s = getSession(p.info.id);
         s.pendingTitle = p.info.title;
-        setTabTitle(`opencode-${p.info.id}`, sessionCwd.get(p.info.id), null, p.info.title);
+        setTabTitle(toVibeSessionId(p.info.id), sessionCwd.get(p.info.id), null, p.info.title);
       }
       return null;
     }
     if (t === "session.status" && p.sessionID) {
-      const sid = `opencode-${p.sessionID}`;
+      const sid = toVibeSessionId(p.sessionID);
       const s = getSession(p.sessionID);
       const cwd = sessionCwd.get(p.sessionID);
       if (p.status?.type === "idle") {
@@ -224,13 +368,13 @@ export default async ({ client, serverUrl }) => {
       const display = displayUserText(text);
       if (meta.role === "user" && text) {
         s.lastUserText = display || text;
-        return base(`opencode-${meta.sessionID}`, { hook_event_name: "UserPromptSubmit", cwd, prompt: display || text });
+        return base(toVibeSessionId(meta.sessionID), { hook_event_name: "UserPromptSubmit", cwd, prompt: display || text });
       }
       if (meta.role === "assistant" && text) s.lastAssistantText = text;
       return null;
     }
     if (t === "message.part.updated" && p.part?.type === "tool" && p.part?.sessionID) {
-      const sid = `opencode-${p.part.sessionID}`;
+      const sid = toVibeSessionId(p.part.sessionID);
       const st = p.part.state?.status;
       const cwd = sessionCwd.get(p.part.sessionID);
       const toolName = (p.part.tool || "").charAt(0).toUpperCase() + (p.part.tool || "").slice(1);
@@ -247,7 +391,7 @@ export default async ({ client, serverUrl }) => {
       const toolInput = { patterns, metadata: p.metadata };
       if (p.permission === "bash" && patterns.length > 0) toolInput.command = patterns.join(" && ");
       if ((p.permission === "edit" || p.permission === "write") && patterns.length > 0) toolInput.file_path = patterns[0];
-      return base(`opencode-${p.sessionID}`, {
+      return base(toVibeSessionId(p.sessionID), {
         hook_event_name: "PermissionRequest",
         cwd: sessionCwd.get(p.sessionID),
         tool_name: toolName,
@@ -256,7 +400,7 @@ export default async ({ client, serverUrl }) => {
       });
     }
     if (t === "permission.replied" && p.sessionID) {
-      return base(`opencode-${p.sessionID}`, { hook_event_name: "PostToolUse", cwd: sessionCwd.get(p.sessionID) });
+      return base(toVibeSessionId(p.sessionID), { hook_event_name: "PostToolUse", cwd: sessionCwd.get(p.sessionID) });
     }
     if (t === "question.asked" && p.id && p.sessionID) {
       const questions = (p.questions || []).map((q) => ({
@@ -265,7 +409,7 @@ export default async ({ client, serverUrl }) => {
         options: (q.options || []).map((o) => ({ label: o.label, description: o.description })),
         multiSelect: q.multiple || false,
       }));
-      return base(`opencode-${p.sessionID}`, {
+      return base(toVibeSessionId(p.sessionID), {
         hook_event_name: "PermissionRequest",
         cwd: sessionCwd.get(p.sessionID),
         tool_name: "AskUserQuestion",
@@ -274,10 +418,12 @@ export default async ({ client, serverUrl }) => {
       });
     }
     if ((t === "question.replied" || t === "question.rejected") && p.sessionID) {
-      return base(`opencode-${p.sessionID}`, { hook_event_name: "PostToolUse", cwd: sessionCwd.get(p.sessionID) });
+      return base(toVibeSessionId(p.sessionID), { hook_event_name: "PostToolUse", cwd: sessionCwd.get(p.sessionID) });
     }
     return null;
   }
+
+  setTimeout(() => { backfillSessions(); }, 250);
 
   return {
     "event": async ({ event }) => {
@@ -326,6 +472,7 @@ export default async ({ client, serverUrl }) => {
         return;
       }
 
+      if (mapped.hook_event_name !== "PermissionRequest") backfillSessions();
       await sendToSocket(mapped);
     },
 
