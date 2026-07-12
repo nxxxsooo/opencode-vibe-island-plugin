@@ -10,6 +10,9 @@ Make [Vibe Island](https://vibeisland.app) treat your **OpenCode** sessions as O
 
 </div>
 
+> [!NOTE]
+> This repository is archived and no longer actively maintained. Vibe Island now provides an official OpenCode integration over SSE and REST, and this author's local setup no longer uses Vibe Island. The code remains available as a historical workaround for Claude-hook forwarding conflicts in stacked OpenCode and oh-my-openagent setups.
+
 > Not affiliated with Vibe Island. Vibe Island is © Edward Luo / vibeisland.app. This is a community plugin against its documented Unix socket protocol.
 
 ---
